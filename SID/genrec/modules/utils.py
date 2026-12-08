@@ -1,0 +1,200 @@
+"""
+utils
+"""
+import argparse
+import gin
+import logging
+import os
+import torch
+from datetime import datetime
+from genrec.data.schemas import TokenizedSeqBatch
+from einops import rearrange
+from torch import Tensor
+
+
+def setup_logger(save_dir: str, name: str = "train") -> logging.Logger:
+    """
+    Setup logger to write to both file and console.
+
+    Args:
+        save_dir: Directory to save log file
+        name: Logger name (also used in log filename)
+
+    Returns:
+        Configured logger instance
+    """
+    os.makedirs(save_dir, exist_ok=True)
+    logger = logging.getLogger(name)
+    if logger.handlers:
+        return logger
+
+    logger.setLevel(logging.DEBUG)
+
+    # File handler - debug level
+    log_file = os.path.join(save_dir, f"{name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+    fh = logging.FileHandler(log_file)
+    fh.setLevel(logging.DEBUG)
+    fh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
+
+    # Console handler - info level
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(logging.Formatter('%(message)s'))
+
+    logger.addHandler(fh)
+    logger.addHandler(ch)
+    return logger
+
+
+def reset_kv_cache(fn):
+    """
+    Reset the kv cache before and after the function call.
+    """
+    def inner(self, *args, **kwargs):
+        """
+        Set the model to evaluation mode and restore the original mode after the function call.
+        """
+        self.decoder.reset_kv_cache()
+        out = fn(self, *args, **kwargs)
+        self.decoder.reset_kv_cache()
+        return out
+    
+    return inner
+
+
+def reset_encoder_cache(fn):
+    """
+    Reset the encoder cache before and after the function call.
+    """
+    def inner(self, *args, **kwargs):
+        """
+        Set the model to evaluation mode and restore the original mode after the function call.
+        """
+        if self.jagged_mode:
+            self.transformer.cached_enc_output = None
+        out = fn(self, *args, **kwargs)
+        if self.jagged_mode:
+            self.transformer.cached_enc_output = None
+        return out
+    
+    return inner
+
+
+def eval_mode(fn):
+    """
+    Set the model to evaluation mode and restore the original mode after the function call.
+    """
+    def inner(self, *args, **kwargs):
+        """
+        Set the model to evaluation mode and restore the original mode after the function call.
+        """
+        was_training = self.training
+        self.eval()
+        out = fn(self, *args, **kwargs)
+        self.train(was_training)
+        return out
+
+    return inner
+
+
+def select_columns_per_row(x: Tensor, indices: Tensor) -> torch.Tensor:
+    """
+    Select columns from a tensor for each row.
+    """
+    assert x.shape[0] == indices.shape[0]
+    assert indices.shape[1] <= x.shape[1]
+
+    B = x.shape[0]
+    return x[
+        rearrange(torch.arange(B, device=x.device), "B -> B 1"), indices
+    ]
+
+
+def maybe_repeat_interleave(x, repeats, dim):
+    """
+    Repeat the tensor along the given dimension, but only for the first row.
+    """
+    if not isinstance(x, Tensor):
+        return x
+    return x.repeat_interleave(repeats, dim=dim)
+
+
+def parse_config():
+    """
+    Parse the gin config file with {split} placeholder support.
+
+    The config file can use {split} as a placeholder that gets replaced
+    by the --split argument value.
+
+    Examples:
+        python trainer.py config.gin --split beauty
+        python trainer.py config.gin --split sports --gin "train.epochs=500"
+    """
+    parser = argparse.ArgumentParser()
+    parser.add_argument("config_path", type=str, help="Path to gin config file.")
+    parser.add_argument("--split", type=str, default="beauty",
+                        help="Dataset split (beauty, sports, toys, clothing). Replaces {split} in config.")
+    parser.add_argument("--ot_weight", type=str, default="0.1",
+                        help="ot_weight. Replaces {ot_weight} in config.")
+    parser.add_argument("--do_dcr", type=str, default='-1',
+                        help="do_dcr. Replaces {do_dcr} in config.")
+    parser.add_argument("--gin", action="append", default=[],
+                        help="Gin parameter overrides (can be specified multiple times).")
+    parser.add_argument("--ot_start", type=int, default=200,
+                        help="Epoch to start OT loss. Replaces {ot_start} in config.")
+    parser.add_argument("--ot_temp", type=float, default=0.5,
+                        help="Epoch to start OT loss. Replaces {ot_temp} in config.")
+    args = parser.parse_args()
+
+    # Read config file
+    with open(args.config_path, 'r') as f:
+        config_content = f.read()
+
+    # Replace {split} placeholder if --split is provided
+    if args.split:
+        config_content = config_content.replace('{split}', args.split)
+    if args.ot_weight:
+        config_content = config_content.replace('{ot_weight}', str(args.ot_weight))
+    if args.do_dcr:
+        config_content = config_content.replace('{do_dcr}', str(args.do_dcr))
+    if args.ot_start:
+        config_content = config_content.replace('{ot_start}', str(args.ot_start))
+    if args.ot_temp:
+        config_content = config_content.replace('{ot_temp}', str(args.ot_temp))
+
+    # Parse config
+    gin.parse_config(config_content)
+
+    # Apply additional gin bindings (also replace {split} placeholder)
+    if args.gin:
+        if args.split:
+            args.gin = [g.replace('{split}', args.split) for g in args.gin]
+        if args.ot_weight:
+            args.gin = [g.replace('{ot_weight}', str(args.ot_weight)) for g in args.gin]
+        if args.do_dcr:
+            args.gin = [g.replace('{do_dcr}', str(args.do_dcr)) for g in args.gin]
+        if args.ot_start:
+            args.gin = [g.replace('{ot_start}', str(args.ot_start)) for g in args.gin]
+        if args.ot_temp:
+            args.gin = [g.replace('{ot_temp}', str(args.ot_temp)) for g in args.gin]
+        gin.parse_config(args.gin)
+
+
+@torch.no_grad
+def compute_debug_metrics(batch: TokenizedSeqBatch, model_output=None, prefix: str="") -> dict:
+    """
+    Compute debug metrics for a batch of sequences.
+    """
+    seq_lengths = batch.seq_mask.sum(axis=1).to(torch.float32)
+    prefix = prefix + "_"
+    debug_metrics = {
+        prefix + f"seq_length_p{q}": torch.quantile(seq_lengths, q=q).detach().cpu().item() 
+        for q in [0.25, 0.5, 0.75, 0.9, 1]
+    }
+    if model_output is not None:
+        loss_debug_metrics = {
+            prefix + f"loss_{d}": model_output.loss_d[d].detach().cpu().item() \
+            for d in range(batch.sem_ids_fut.shape[1])
+        }
+        debug_metrics.update(loss_debug_metrics)
+    return debug_metrics

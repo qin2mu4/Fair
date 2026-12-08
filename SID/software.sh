@@ -1,0 +1,3 @@
+export CUDA_VISIBLE_DEVICES=4
+
+python genrec/trainers/rqvae_trainer.py config/SID/amazon2018/rqvae.gin --split software --ot_weight 0.5 --do_dcr 0,1,2,3
